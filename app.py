@@ -16,6 +16,8 @@ import hashlib
 import os
 from inventory import Store, now
 import import_review
+import projects
+import backup
 from flask import Flask, request, jsonify, send_from_directory, abort
 import qrcode
 from printing import preview_page, print_raster, print_sheet, probe, ports
@@ -29,6 +31,13 @@ if sys.stderr is None: sys.stderr=open(DATA/'server-error.log','a',encoding='utf
 TOKEN_FILE = DATA/'pairing.key'
 if not TOKEN_FILE.exists(): TOKEN_FILE.write_text(secrets.token_urlsafe(24), encoding='ascii')
 TOKEN = TOKEN_FILE.read_text(encoding='ascii').strip()
+BACKUP_ERROR=''
+if __name__=='__main__':
+    try:
+        backup.startup(DATA)
+    except Exception as exc:
+        BACKUP_ERROR='自动备份失败：'+str(exc)
+        print(BACKUP_ERROR,file=sys.stderr)
 STORE=Store(DATA/'inventory.sqlite3')
 AUDIT_JOBS={}
 AUDIT_LOCK=threading.Lock()
@@ -115,7 +124,7 @@ def error(e):
 
 @app.after_request
 def no_stale_frontend(response):
-    if request.path=='/' or request.path.endswith(('app.js','manage.js','manage.css')):
+    if request.path=='/' or request.path.endswith(('app.js','manage.js','projects.js','manage.css')):
         response.headers['Cache-Control']='no-store'
     return response
 
@@ -193,6 +202,39 @@ def inventory_detail(code):
 def inventory_adjust(code):
     b=request.json
     return jsonify(STORE.adjust(parse_code(code),b.get('quantity'),b.get('location',''),b.get('note',''),b.get('expected_updated')))
+
+@app.get('/api/backups')
+def backup_list():
+    files=sorted((DATA/'backups').glob('b1-*.zip'),key=lambda f:f.stat().st_mtime,reverse=True)
+    return jsonify(files=[f.name for f in files[:10]],warning=BACKUP_ERROR)
+
+@app.post('/api/backups')
+def backup_create():
+    global BACKUP_ERROR
+    path=backup.create(DATA)
+    BACKUP_ERROR=''
+    return jsonify(filename=path.name)
+
+@app.get('/api/projects')
+def project_list():
+    return jsonify(projects=projects.listing(STORE))
+
+@app.post('/api/projects')
+def project_create():
+    return jsonify(projects.detail(STORE,projects.create(STORE,request.json)))
+
+@app.get('/api/projects/<ident>')
+def project_detail(ident):
+    return jsonify(projects.detail(STORE,ident))
+
+@app.post('/api/projects/<ident>/move')
+def project_move(ident):
+    projects.move(STORE,ident,request.json)
+    return jsonify(projects.detail(STORE,ident))
+
+@app.post('/api/inventory/<code>/out')
+def stock_out(code):
+    return jsonify(project=projects.direct(STORE,parse_code(code),request.json))
 
 @app.get('/api/imports')
 def import_list():return jsonify(imports=STORE.list_imports())

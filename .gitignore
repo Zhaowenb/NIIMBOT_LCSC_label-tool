@@ -20,3 +20,7 @@ node_modules/
 !/research/C14663.json
 !/research/C844890.json
 !/research/decoder-selection.md
+
+/restored-data/
+b1-*.zip
+*.source

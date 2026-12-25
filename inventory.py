@@ -52,6 +52,7 @@ class Store:
         self.path=Path(path)
         self.path.parent.mkdir(parents=True,exist_ok=True)
         with self.connect() as db:
+            from projects import SCHEMA
             db.executescript('''
             PRAGMA journal_mode=WAL;
             CREATE TABLE IF NOT EXISTS items(code TEXT PRIMARY KEY,product TEXT,quantity INTEGER NOT NULL DEFAULT 0 CHECK(quantity>=0),location TEXT NOT NULL DEFAULT '',updated TEXT NOT NULL);
@@ -60,7 +61,7 @@ class Store:
             CREATE TABLE IF NOT EXISTS imports(id TEXT PRIMARY KEY,filename TEXT NOT NULL,digest TEXT NOT NULL,kind TEXT NOT NULL,state TEXT NOT NULL,payload TEXT NOT NULL,created TEXT NOT NULL,updated TEXT NOT NULL);
             CREATE INDEX IF NOT EXISTS import_digest ON imports(digest,kind);
             CREATE UNIQUE INDEX IF NOT EXISTS import_digest_unique ON imports(digest,kind);
-            ''')
+            '''+SCHEMA)
     @contextmanager
     def connect(self):
         db=sqlite3.connect(self.path,timeout=15)
@@ -104,14 +105,15 @@ class Store:
             return {'registered':True,'duplicate':False,'quantity_added':qty,'quantity_conflict':False,'code':code}
     def list_items(self,search='',limit=500):
         with self.connect() as db:
-            rows=db.execute("SELECT i.*,(SELECT count(*) FROM events e WHERE e.code=i.code AND e.delta IS NULL AND e.id>COALESCE((SELECT max(a.id) FROM events a WHERE a.code=i.code AND a.kind='adjust'),0)) pending FROM items i WHERE code LIKE ? OR product LIKE ? OR location LIKE ? ORDER BY updated DESC LIMIT ?",('%'+search+'%','%'+search+'%','%'+search+'%',limit)).fetchall()
+            rows=db.execute("SELECT i.*,(SELECT coalesce(sum(reserved),0) FROM project_lines WHERE code=i.code) reserved,(SELECT count(*) FROM events e WHERE e.code=i.code AND e.delta IS NULL AND e.id>COALESCE((SELECT max(a.id) FROM events a WHERE a.code=i.code AND a.kind='adjust'),0)) pending FROM items i WHERE code LIKE ? OR product LIKE ? OR location LIKE ? ORDER BY updated DESC LIMIT ?",('%'+search+'%','%'+search+'%','%'+search+'%',limit)).fetchall()
             return [self.item_dict(r) for r in rows]
     def item_dict(self,row):
         d=dict(row);d['product']=json.loads(d['product']) if d.get('product') else None
+        d['available']=d['quantity']-d['reserved']
         return d
     def item(self,code):
         with self.connect() as db:
-            r=db.execute("SELECT i.*,(SELECT count(*) FROM events e WHERE e.code=i.code AND e.delta IS NULL AND e.id>COALESCE((SELECT max(a.id) FROM events a WHERE a.code=i.code AND a.kind='adjust'),0)) pending FROM items i WHERE code=?",(code,)).fetchone()
+            r=db.execute("SELECT i.*,(SELECT coalesce(sum(reserved),0) FROM project_lines WHERE code=i.code) reserved,(SELECT count(*) FROM events e WHERE e.code=i.code AND e.delta IS NULL AND e.id>COALESCE((SELECT max(a.id) FROM events a WHERE a.code=i.code AND a.kind='adjust'),0)) pending FROM items i WHERE code=?",(code,)).fetchone()
             return self.item_dict(r) if r else None
     def events(self,code):
         with self.connect() as db:
@@ -125,6 +127,8 @@ class Store:
             row=db.execute('SELECT quantity,updated FROM items WHERE code=?',(code,)).fetchone()
             if not row:raise ValueError('物料不存在')
             if expected!=row['updated']:raise ValueError('库存已在其他页面更新，请刷新后再盘点')
+            reserved=db.execute('SELECT coalesce(sum(reserved),0) FROM project_lines WHERE code=?',(code,)).fetchone()[0]
+            if quantity<reserved:raise ValueError('盘点数量低于项目预留，请先释放预留')
             delta=quantity-row['quantity']
             db.execute('UPDATE items SET quantity=?,location=?,updated=? WHERE code=?',(quantity,str(location)[:100],now(),code))
             db.execute('INSERT INTO events(code,delta,kind,source_key,details,created) VALUES(?,?,?,?,?,?)',(code,delta,'adjust','adjust:'+secrets.token_hex(16),encode({'note':str(note)[:500],'before':row['quantity'],'after':quantity}),now()))

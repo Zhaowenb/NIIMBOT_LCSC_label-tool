@@ -270,7 +270,7 @@ def invalidate_review(payload):
             continue
         if not row.get('inferred_quantity'):
             row['quantity']=quantity(row['source'].get('quantity'))
-        for field in ('approved','approved_at','approval_note','status','stock',
+        for field in ('approved','approved_at','approval_note','status','stock','available',
                       'required','total_required','shortage','product','alternatives'):
             row.pop(field,None)
         row['issues']=[]
@@ -290,7 +290,7 @@ def review(payload,kind,lookup,store,progress=lambda i,n:None):
     for row in rows:
         if not row['excluded'] and row['code'] and row['quantity']:totals[row['code']]+=row['quantity']*multiplier
     products={};inventory={x['code']:x for x in store.list_items(limit=100000)}
-    remaining={code:inventory.get(code,{}).get('quantity',0) for code in totals}
+    remaining={code:inventory.get(code,{}).get('available',0) for code in totals}
     for i,row in enumerate(rows):
         if row.get('received'):
             progress(i+1,len(rows));continue
@@ -319,6 +319,7 @@ def review(payload,kind,lookup,store,progress=lambda i,n:None):
                 product=products[row['code']];row['product']=product;check_source(row,product)
                 for warning in product.get('warnings',[]):issue(row,'manual',warning)
                 existing=inventory.get(row['code']);row['stock']=existing.get('quantity',0) if existing else 0
+                row['available']=existing['available'] if existing else 0
                 if existing and existing.get('pending'):issue(row,'manual','库存存在待补数量的扫码记录，缺料计算可能偏大')
                 if kind=='lcsc' and existing:
                     match=store.check_receipt(row)
@@ -334,10 +335,10 @@ def review(payload,kind,lookup,store,progress=lambda i,n:None):
                     candidates=[]
                     for item in inventory.values():
                         other=item.get('product')
-                        if item['quantity']<=0 or not other or item['code']==row['code']:continue
+                        if item['available']<=0 or not other or item['code']==row['code']:continue
                         if other.get('family')!=product.get('family'):continue
                         assessment=compare_alternative(product,other)
-                        if not assessment['rejected']:assessment['stock']=item['quantity'];candidates.append(assessment)
+                        if not assessment['rejected']:assessment['stock']=item['available'];candidates.append(assessment)
                     row['alternatives']=candidates[:10]
                     if candidates:issue(row,'manual','找到库存候选替代料，须核对参数及电路条件后人工决定')
                 if product.get('family') not in ('电阻','电容'):
