@@ -100,7 +100,7 @@ def lookup(code):
             STORE.put_product(cached)
             return cached
     url = 'https://wmsc.lcsc.com/ftps/wm/product/detail?productCode='+code
-    with urllib.request.urlopen(urllib.request.Request(url, headers={'User-Agent':'Mozilla/5.0'}), timeout=20) as r:
+    with urllib.request.urlopen(urllib.request.Request(url, headers={'User-Agent':'Mozilla/5.0'}), timeout=7) as r:
         data = json.load(r)
     p = data.get('result') or {}
     if data.get('code') != 200 or p.get('productCode') != code:
@@ -115,7 +115,8 @@ def lookup(code):
 def auth():
     if request.path.startswith('/api/'):
         if not secrets.compare_digest(request.headers.get('X-Pairing-Key', ''), TOKEN): abort(403)
-        if request.method == 'POST' and not request.is_json: abort(415)
+        photo=request.path=='/api/decode' and request.mimetype=='application/octet-stream'
+        if request.method == 'POST' and not request.is_json and not photo: abort(415)
 
 @app.errorhandler(Exception)
 def error(e):
@@ -164,11 +165,21 @@ def scan_api():
 @app.post('/api/decode')
 def decode_photo():
     from photo_decode import decode
-    raw = request.json.get('image', '')
-    if not isinstance(raw,str): raise ValueError('图片格式错误')
-    encoded = raw.split(',',1)[-1]
-    data = base64.b64decode(encoded,validate=True)
-    results=decode(data)
+    if request.mimetype=='application/octet-stream':
+        data=request.get_data(cache=False)
+    else:
+        raw=request.json.get('image','')
+        if not isinstance(raw,str): raise ValueError('图片格式错误')
+        data=base64.b64decode(raw.split(',',1)[-1],validate=True)
+    def supported(text):
+        try:
+            parse_code(text)
+            return True
+        except ValueError:
+            return False
+    started=time.monotonic()
+    results=decode(data,accept=supported)
+    elapsed=round((time.monotonic()-started)*1000)
     valid=[]
     for text in results:
         try:
@@ -184,6 +195,7 @@ def decode_photo():
         if results: raise ValueError('已识别到二维码，但内容不是支持的立创料号格式，请换成器件袋上的商品二维码')
         raise ValueError('照片中的二维码未解出。已尝试原图、局部定位和增强；请让二维码占画面约一半，并避开反光。')
     if len(valid)>1: raise ValueError('照片中有多个不同的立创二维码，请一次拍一袋')
+    valid[0]['decode_ms']=elapsed
     valid[0]['receipt']=STORE.scan(valid[0]['raw'],valid[0]['code'])
     return jsonify(valid[0])
 

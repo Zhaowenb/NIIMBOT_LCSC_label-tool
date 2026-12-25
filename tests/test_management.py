@@ -361,6 +361,43 @@ class ManagementTests(unittest.TestCase):
             self.assertEqual(self.post('decode',{'image':'AAAA'}).status_code,400)
         self.assertIsNone(self.store.item('C25804'))
 
+    def test_original_photo_upload_and_legacy_client_deduplicate(self):
+        import io,qrcode
+        photo=io.BytesIO()
+        qrcode.make('{pc:C25804,qty:7,on:demo,cc:1}').save(photo,format='PNG')
+        raw=photo.getvalue()
+        for headers,status in (({},403),(self.headers,200)):
+            r=self.client.post('/api/decode',data=raw,content_type='application/octet-stream',headers=headers)
+            self.assertEqual(r.status_code,status,r.json)
+        self.assertEqual(r.json['receipt']['quantity_added'],7)
+        self.assertIn('decode_ms',r.json)
+        old=self.post('decode',{'image':base64.b64encode(raw).decode()})
+        self.assertTrue(old.json['receipt']['duplicate'])
+        self.assertEqual(self.store.item('C25804')['quantity'],7)
+        r=self.client.post('/api/scan',data=raw,content_type='application/octet-stream',headers=self.headers)
+        self.assertEqual(r.status_code,415)
+
+    def test_non_product_qr_does_not_stop_fallback(self):
+        import io,qrcode
+        from unittest.mock import patch
+        import photo_decode
+        photo=io.BytesIO()
+        qrcode.make('unrelated').save(photo,format='PNG')
+        with patch.object(photo_decode,'wechat_decode',return_value=['{pc:C25804,qty:4}']):
+            r=self.post('decode',{'image':base64.b64encode(photo.getvalue()).decode()})
+        self.assertEqual(r.json['code'],'C25804')
+        self.assertEqual(self.store.item('C25804')['quantity'],4)
+
+    def test_uniform_frame_skips_expensive_passes(self):
+        import io,photo_decode
+        from unittest.mock import patch
+        from PIL import Image
+        buf=io.BytesIO()
+        Image.new('RGB',(1600,1200),'gray').save(buf,'JPEG')
+        with patch.object(photo_decode,'wechat_decode') as expensive:
+            self.assertEqual(photo_decode.decode(buf.getvalue()),[])
+            expensive.assert_not_called()
+
     def test_thermal_ink_recovery(self):
         import qrcode,numpy as np,zxingcpp
         from photo_decode import restore_faded_qr

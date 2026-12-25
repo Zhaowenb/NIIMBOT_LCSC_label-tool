@@ -2,6 +2,7 @@ const $ = id => document.getElementById(id);
 const key = new URLSearchParams(location.search).get('key') || sessionStorage.getItem('pairKey') || '';
 if (key) sessionStorage.setItem('pairKey', key);
 let queue = [null, null, null, null], selected = -1, busy = false, querying = false;
+let decoding = false;
 let stream = null, lastRaw = '', lastSeen = 0, revision = 0, draftWarnings = [];
 try { const q = JSON.parse(localStorage.getItem('b1QueueV2')); if (Array.isArray(q) && q.length === 4) queue = q; } catch {}
 function msg(s, error = false) { $('message').textContent = s; $('message').className = 'msg' + (error ? ' error' : ''); }
@@ -27,7 +28,7 @@ function drawQueue() {
   $('print').textContent = `打印这一版 · ${count()} 张${count() < 4 ? '，其余空白' : ''}`;
   $('remove').disabled = selected < 0 || !queue[selected] || busy;
   $('add').textContent = selected >= 0 && queue[selected] ? '保存到所选位置' : '加入待打印';
-  $('add').disabled = busy; $('lookup').disabled = busy || querying; $('photo').disabled = busy;
+  $('add').disabled = busy; $('lookup').disabled = busy || querying || decoding; $('live').disabled = busy || decoding; $('photo').disabled = busy || decoding || querying;
 }
 let previewSettings, calibrationSettings;
 async function preview() {
@@ -54,7 +55,7 @@ async function commitDraft(automatic = false) {
 async function lookup(raw = $('raw').value, registered = false) {
   if (querying || busy) return;
   if (count() === 4 && selected < 0) { msg('四格已满，请先打印，或点击一格后扫码替换', true); return; }
-  querying = true; drawQueue(); msg('正在查询元器件资料…');
+  querying = true; drawQueue(); msg(registered?'已识别，正在查询商城资料…':'正在查询元器件资料…');
   try {
     const j = await api('lookup', { raw });
     if (j.receipt && !registered) {
@@ -65,7 +66,7 @@ async function lookup(raw = $('raw').value, registered = false) {
     draftWarnings = j.warnings || []; $('draftWarning').textContent = draftWarnings.join('；');
     if (draftWarnings.length) msg('已查到资料，请补充确认后点击“加入待打印”：' + draftWarnings.join('；'), true);
     else await commitDraft(true);
-  } catch (e) { msg(e.message, true); }
+  } catch (e) { msg((registered?'已识别，查询或排版未完成：':'')+e.message, true); }
   finally { querying = false; drawQueue(); }
 }
 function setBusy(value) {
@@ -109,24 +110,48 @@ function decode(source, w, h) {
 }
 function showReceipt(r) {
   const s=r.quantity_conflict?'二维码已登记，但数量与上次不同，请在库存中核对':r.duplicate?'已入库，此码重复扫描未增加数量':r.quantity_added===null?'已登记物料，数量待补充':`已入库 ${r.quantity_added} 个`;
-  $('receiptState').textContent=r.code+' · '+(r.batch_message||s);
+  $('receiptState').textContent=r.code+' · '+(r.batch_message||s)+(r.decode_ms==null?'':' · 解码 '+(r.decode_ms/1000).toFixed(2)+' 秒');
 }
 async function scanned(raw, explicit = false, receipt = null) {
   if (!explicit && raw === lastRaw) { lastSeen = Date.now(); return; }
   if (querying || busy) { if(receipt) showReceipt(receipt); return; }
   lastRaw = raw; lastSeen = Date.now(); $('raw').value = raw;
-  try { const result=receipt || await api('scan',{raw}); showReceipt(result); if(!result.registered){msg(result.batch_message,true);return;} } catch(e) {msg('入库登记失败：'+e.message,true);return;}
-  navigator.vibrate?.(70); lookup(raw, true);
+  let result;
+  try { result=receipt || await api('scan',{raw}); showReceipt(result); if(!result.registered){msg(result.batch_message,true);return;} } catch(e) {msg('入库登记失败：'+e.message,true);return;}
+  navigator.vibrate?.(70); await lookup(result.code, true);
+}
+function uploadPhoto(file) {
+  return new Promise((resolve,reject)=>{
+    const xhr=new XMLHttpRequest();
+    xhr.open('POST','/api/decode');
+    xhr.setRequestHeader('Content-Type','application/octet-stream');
+    xhr.setRequestHeader('X-Pairing-Key',key);
+    xhr.responseType='json';
+    xhr.timeout=45000;
+    xhr.upload.onprogress=e=>{
+      if(e.lengthComputable)msg('照片上传中 '+Math.round(e.loaded/e.total*100)+'%');
+    };
+    xhr.upload.onload=()=>msg('上传完成，电脑正在识别二维码…');
+    xhr.onerror=xhr.ontimeout=()=>reject(Error('传输中断或超时，请先核对库存和 Wi-Fi 连接'));
+    xhr.onload=()=>{
+      if(xhr.status===200 && xhr.response)resolve(xhr.response);
+      else reject(Error(xhr.response?.error||'照片上传失败，请刷新页面并检查配对'));
+    };
+    xhr.send(file);
+  });
 }
 $('photo').onchange = async e => {
-  const f = e.target.files[0]; if (!f) return;
-  msg('正在将照片交给电脑识别…');
+  const f=e.target.files[0]; if(!f || decoding)return;
+  decoding=true;
+  stop();drawQueue();
+  $('receiptState').textContent='';
   try {
-    if (f.size > 14 * 1024 * 1024) throw Error('照片超过 14 MB，请降低分辨率');
-    const data = await new Promise((resolve, reject) => { const r = new FileReader(); r.onload = () => resolve(r.result); r.onerror = reject; r.readAsDataURL(f); });
-    const result = await api('decode', { image: data }); await scanned(result.raw, true, result.receipt);
-  } catch (e) { msg(e.message, true); }
-  finally { e.target.value = ''; }
+    if(f.size>20*1024*1024)throw Error('照片超过 20 MB，请用普通拍照模式');
+    msg('正在上传照片到本机…');
+    const result=await uploadPhoto(f);
+    await scanned(result.raw,true,{...result.receipt,decode_ms:result.decode_ms});
+  }catch(e){msg(e.message,true);}
+  finally{e.target.value='';decoding=false;drawQueue();}
 };
 function stop() { stream?.getTracks().forEach(t => t.stop()); stream = null; $('video').hidden = true; $('stop').hidden = true; }
 $('live').onclick = async () => {

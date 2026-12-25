@@ -28,7 +28,10 @@ def wechat_decode(image):
         # module detail at 2000px; retry native resolution only on failure.
         sized=image.copy();sized.thumbnail((2000,2000))
         for im in [sized,image] if sized.size!=image.size else [image]:
-            texts,_=WECHAT.detectAndDecode(cv2.cvtColor(np.array(im),cv2.COLOR_RGB2BGR))
+            try:
+                texts,_=WECHAT.detectAndDecode(cv2.cvtColor(np.array(im),cv2.COLOR_RGB2BGR))
+            except cv2.error:
+                continue
             if texts: return list(texts)
     return []
 
@@ -51,39 +54,43 @@ def restore_faded_qr(gray):
         for factor in (.25,.33):
             yield cv2.resize(mask,None,fx=factor,fy=factor,interpolation=cv2.INTER_AREA)
 
-def decode(data):
+def decode(data,accept=None):
     started=time.monotonic()
     with Image.open(io.BytesIO(data)) as source:
         if source.width*source.height>50000000:
             raise ValueError('照片超过 5000 万像素，请用普通拍照模式')
         image=ImageOps.exif_transpose(source).convert('RGB')
     seen=set()
-    formats=zxingcpp.BarcodeFormat.QRCode | zxingcpp.BarcodeFormat.DataMatrix
+    def remember(texts):
+        seen.update(texts)
+        return any(accept(text) for text in seen) if accept else bool(seen)
+    def expired():
+        return time.monotonic()-started>=5
+
+    formats=(zxingcpp.BarcodeFormat.QRCode,zxingcpp.BarcodeFormat.DataMatrix)
     def read(im, binarizer=zxingcpp.Binarizer.LocalAverage):
         result=zxingcpp.read_barcodes(im,formats=formats,binarizer=binarizer,try_rotate=True,try_downscale=True,try_invert=True)
-        for code in result:
-            if code.text not in seen: seen.add(code.text)
-        return bool(result)
+        return remember(code.text for code in result)
     def repaired_read(im):
         if read(im): return True
         try:
             from pyzbar.pyzbar import decode as zbar_decode, ZBarSymbol
         except (ImportError,OSError):
             return False
-        for code in zbar_decode(im,symbols=[ZBarSymbol.QRCODE]):
-            seen.add(code.data.decode('utf-8'))
-        return bool(seen)
-    # Native-resolution first, then a smaller full frame. Dense bag labels and
+        return remember(code.data.decode('utf-8',errors='replace')
+                        for code in zbar_decode(im,symbols=[ZBarSymbol.QRCODE]))
+    # Keep native resolution for localization and repair. Dense bag labels and
     # large phone photos behave differently; do not resize away fine modules.
     if read(image): return list(seen)
-    # Selection is based on the real bag-photo comparison, not brand name:
-    # quick ZXing pass, complementary WeChat model, then ZXing/ZBar repair.
-    try:
-        texts=wechat_decode(image)
-    except (ImportError,AttributeError):
-        # A standard OpenCV installation may lack the contrib decoder.
-        texts=[]
-    if texts:return texts
+    low,high=ImageOps.grayscale(image).getextrema()
+    if high==low:
+        return list(seen)
+    def complementary():
+        try:
+            return remember(wechat_decode(image))
+        except (ImportError,AttributeError):
+            return False
+    tried_wechat=False
     # Damaged thermal print: tiny white holes split black modules. Locate on
     # the native-resolution image, binarize, then close holes in black ink by
     # opening the white foreground. This is essential for the real C7419421
@@ -99,21 +106,30 @@ def decode(data):
             pad=max(16,round(max(x1-x0,y1-y0)*.08))
             candidate=native[max(0,int(y0)-pad):min(native.shape[0],int(y1)+pad),max(0,int(x0)-pad):min(native.shape[1],int(x1)+pad)]
         else:
-            candidate=native
+            # Avoid repeated 12–50 MP scans when no QR region was located.
+            if complementary():return list(seen)
+            tried_wechat=True
+            factor=min(1,1600/max(native.shape))
+            candidate=cv2.resize(native,None,fx=factor,fy=factor,interpolation=cv2.INTER_AREA)
         if repaired_read(candidate): return list(seen)
         for repaired in restore_faded_qr(candidate):
+            if expired(): break
             if repaired_read(repaired): return list(seen)
-        for scale in [.5,.75,1]:
+        for scale in ([.5,.75,1] if located else [.5,.75]):
+            if expired():break
             scaled=cv2.resize(candidate,None,fx=scale,fy=scale,interpolation=cv2.INTER_AREA)
             for threshold in [180,160,140,200,100]:
-                if time.monotonic()-started>10: break
+                if expired(): break
                 binary=cv2.threshold(scaled,threshold,255,cv2.THRESH_BINARY)[1]
                 repaired=cv2.morphologyEx(binary,cv2.MORPH_OPEN,np.ones((2,2),np.uint8))
                 if repaired_read(repaired) or repaired_read(binary): return list(seen)
     except ImportError:
         pass
-    reduced=image.copy(); reduced.thumbnail((2200,2200))
-    if reduced.size!=image.size and read(reduced): return list(seen)
+    if not tried_wechat and complementary():return list(seen)
+    if expired():return list(seen)
+    reduced=image.copy()
+    reduced.thumbnail((2200,2200))
+    if reduced.size!=image.size and read(reduced):return list(seen)
     gray=ImageOps.grayscale(reduced)
     if read(gray,zxingcpp.Binarizer.GlobalHistogram): return list(seen)
     if read(ImageOps.autocontrast(gray).filter(ImageFilter.UnsharpMask(radius=1.2,percent=140,threshold=3))): return list(seen)
@@ -138,7 +154,7 @@ def decode(data):
     # photo. The native image is kept, rather than resampling the QR repeatedly.
     w,h=image.size
     for top,left in [(0,0),(0,.4),(.4,0),(.4,.4)]:
-        if time.monotonic()-started>10: break
+        if expired(): break
         tile=image.crop((int(left*w),int(top*h),min(w,int((left+.6)*w)),min(h,int((top+.6)*h))))
         if read(tile): return list(seen)
     return list(seen)
