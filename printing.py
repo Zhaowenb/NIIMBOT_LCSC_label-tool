@@ -3,7 +3,7 @@ import json
 import time
 import struct
 from pathlib import Path
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageDraw, ImageFont, ImageOps
 from niimprint.printer import PrinterClient, SerialTransport, InfoEnum
 from serial.tools.list_ports import comports
 
@@ -70,15 +70,45 @@ def render(labels, settings=None):
             d.text((x+w/2, y+h/2+(i-1)*30), s, font=font, fill='black', anchor='mm')
     return im
 
-def print_sheet(labels, settings):
-    # Official template: 50mm across the roll, 30mm along feed. The B1 head
-    # covers the central 48mm. Crop only the official 1mm outside margins.
+def calibration_page():
+    paper=Image.new('RGB',(400,240),'white')
+    draw=ImageDraw.Draw(paper)
+    for y in (60,180):
+        for x in (100,300):
+            draw.rectangle((x-64,y-32,x+64,y+32),outline='black')
+            draw.line((x-24,y,x+24,y),fill='black')
+            draw.line((x,y-24,x,y+24),fill='black')
+            for i in (-16,-8,8,16):
+                draw.line((x+i,y-3,x+i,y+3),fill='black')
+                draw.line((x-3,y+i,x+3,y+i),fill='black')
+    return paper
+
+def print_raster(labels,settings,calibration=False):
+    paper=calibration_page() if calibration else render(labels,settings)
+    dx,dy=(round(float(settings.get(k,0))*8) for k in ('offset_x','offset_y'))
+    # Validate each sticker before clipping to the central 48 mm print head.
+    for x in (0,200):
+        for y in (0,120):
+            box=ImageOps.invert(paper.crop((x,y,x+200,y+120))).getbbox()
+            if not box:continue
+            left,top,right,bottom=box
+            if (left+dx<max(0,8-x) or right+dx>min(200,392-x)
+                    or top+dy<0 or bottom+dy>120):
+                raise ValueError('偏移会裁切标签，请缩小字号、缩短文字或减小偏移')
+    raster=Image.new('RGB',(384,240),'white')
+    raster.paste(paper,(dx-8,dy))
+    # Match the bit conversion used by niimprint._encode_image.
+    ink=ImageOps.invert(raster.convert('L')).convert('1')
+    return ImageOps.invert(ink.convert('L')).convert('RGB')
+
+def preview_page(labels,settings,calibration=False):
+    page=Image.new('RGB',(400,240),'white')
+    page.paste(print_raster(labels,settings,calibration),(8,0))
+    return page
+
+def print_sheet(labels, settings, calibration=False):
+    image=print_raster(labels,settings,calibration)
     probe(settings.get('port') or None)
-    image = render(labels, settings).crop((8, 0, 392, 240))
-    dx, dy = (round(float(settings.get(k, 0))*8) for k in ('offset_x', 'offset_y'))
-    if dx or dy:
-        shifted = Image.new('RGB', image.size, 'white')
-        shifted.paste(image, (dx, dy)); image = shifted
     c, t = connect(settings.get('port') or None)
     try:
         # Use upstream commands/bitmap encoder, adding bounded waits and checking
@@ -107,7 +137,7 @@ def print_sheet(labels, settings):
                 if page >= 1 and progress == 100 and feed == 100:
                     if not c.end_print():
                         raise RuntimeError('页面完成，但结束确认失败，请检查出纸')
-                    return {'status': 'completed', 'labels': sum(x is not None for x in labels), 'page': page}
+                    return {'status': 'completed', 'labels': 0 if calibration else sum(x is not None for x in labels), 'page': page}
             time.sleep(.25)
         raise RuntimeError('打印结束确认超时，请检查出纸结果后再决定是否重打')
     finally:

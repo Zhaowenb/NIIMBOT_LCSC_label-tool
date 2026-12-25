@@ -17,6 +17,7 @@ ALIASES={
  'refs':['位号','designator','designators','reference','references','refdes','器件位号'],
  'value':['参数','值','value','comment','name','名称','器件名称','商品名称','规格'],
  'order':['订单号','订单编号','order no','order number'],
+ 'pdi':['pdi','订单明细号','订单行号'], 'bag':['cc','袋号','分包号'],
  'dnp':['dnp','不装','不贴','exclude from bom','exclude bom','排除bom','排除BOM'],
  'resistance':['阻值','resistance'], 'capacitance':['容值','capacitance'], 'inductance':['感值','inductance'],
  'tolerance':['精度','误差','tolerance'], 'voltage':['耐压','额定电压','voltage','voltage rating'],
@@ -279,6 +280,12 @@ def review(payload,kind,lookup,store,progress=lambda i,n:None):
     rows=payload['rows'];refs=Counter(r for row in rows if not row['excluded'] for r in row['refs']);codes=Counter(row['code'] for row in rows if row['code'] and not row['excluded'])
     multiplier=payload.get('board_count',1) if kind=='bom' else 1
     if not isinstance(multiplier,int) or not 1<=multiplier<=10000:raise ValueError('制作套数必须为 1 到 10000 的整数')
+    order_rows=defaultdict(list)
+    if kind=='lcsc':
+        for row in rows:
+            order=text(row['source'].get('order')).upper()
+            if order and not row['excluded']:
+                order_rows[(row['code'],order)].append(row)
     totals=defaultdict(int)
     for row in rows:
         if not row['excluded'] and row['code'] and row['quantity']:totals[row['code']]+=row['quantity']*multiplier
@@ -290,6 +297,15 @@ def review(payload,kind,lookup,store,progress=lambda i,n:None):
         row['issues']=[];row['alternatives']=[];row['product']=None
         if row['excluded']:
             row['status']='excluded';progress(i+1,len(rows));continue
+        if kind=='lcsc':
+            order=text(row['source'].get('order')).upper()
+            for other in order_rows.get((row['code'],order),()):
+                if other is row:continue
+                if not any(text(row['source'].get(k)) and text(other['source'].get(k))
+                           and text(row['source'][k]).upper()!=text(other['source'][k]).upper()
+                           for k in ('pdi','bag')):
+                    issue(row,'error','同订单同料号有多行，请补充不同的订单明细号或袋号，或排除重复行')
+                    break
         if not row['code']:issue(row,'error','缺少或无效的立创编号，请修正料号列')
         if row['quantity'] is None:issue(row,'error','数量缺失、为零或不是正整数（公式请先在 Excel 重新计算并保存）')
         if row['inferred_quantity']:issue(row,'warning','数量按位号个数推导，请确认')
@@ -304,7 +320,12 @@ def review(payload,kind,lookup,store,progress=lambda i,n:None):
                 for warning in product.get('warnings',[]):issue(row,'manual',warning)
                 existing=inventory.get(row['code']);row['stock']=existing.get('quantity',0) if existing else 0
                 if existing and existing.get('pending'):issue(row,'manual','库存存在待补数量的扫码记录，缺料计算可能偏大')
-                if kind=='lcsc' and existing and row['stock']>0:issue(row,'manual','该料已有库存，请确认此次导入不是已扫码入库的同一批到货')
+                if kind=='lcsc' and existing:
+                    match=store.check_receipt(row)
+                    if match:
+                        issue(row,'error' if match['conflict'] else 'manual',match['message'])
+                    elif row['stock']>0:
+                        issue(row,'manual','已有库存，请核对订单号、明细号及袋号，缺少订单号无法跨来源去重')
                 need=(row['quantity'] or 0)*multiplier;available=remaining.get(row['code'],0)
                 row.update(required=need,total_required=totals.get(row['code'],0),shortage=max(0,need-available) if kind=='bom' else 0)
                 if kind=='bom':remaining[row['code']]=max(0,available-need)

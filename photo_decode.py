@@ -32,6 +32,25 @@ def wechat_decode(image):
             if texts: return list(texts)
     return []
 
+def restore_faded_qr(gray):
+    """Estimate local paper brightness and average speckled thermal ink."""
+    import cv2
+    import numpy as np
+    side=min(gray.shape)
+    if side<240:
+        return
+    scale=min(1,1200/max(gray.shape))
+    if scale<1:
+        gray=cv2.resize(gray,None,fx=scale,fy=scale,interpolation=cv2.INTER_AREA)
+    width=max(15,round(min(gray.shape)*.06)) | 1
+    kernel=cv2.getStructuringElement(cv2.MORPH_RECT,(width,width))
+    ink=cv2.morphologyEx(gray,cv2.MORPH_BLACKHAT,kernel)
+    smooth=cv2.blur(ink,(width//7+1,)*2)
+    for cutoff in (46,50,35,65):
+        mask=cv2.threshold(smooth,cutoff,255,cv2.THRESH_BINARY_INV)[1]
+        for factor in (.25,.33):
+            yield cv2.resize(mask,None,fx=factor,fy=factor,interpolation=cv2.INTER_AREA)
+
 def decode(data):
     started=time.monotonic()
     with Image.open(io.BytesIO(data)) as source:
@@ -47,7 +66,10 @@ def decode(data):
         return bool(result)
     def repaired_read(im):
         if read(im): return True
-        from pyzbar.pyzbar import decode as zbar_decode, ZBarSymbol
+        try:
+            from pyzbar.pyzbar import decode as zbar_decode, ZBarSymbol
+        except (ImportError,OSError):
+            return False
         for code in zbar_decode(im,symbols=[ZBarSymbol.QRCODE]):
             seen.add(code.data.decode('utf-8'))
         return bool(seen)
@@ -56,7 +78,11 @@ def decode(data):
     if read(image): return list(seen)
     # Selection is based on the real bag-photo comparison, not brand name:
     # quick ZXing pass, complementary WeChat model, then ZXing/ZBar repair.
-    texts=wechat_decode(image)
+    try:
+        texts=wechat_decode(image)
+    except (ImportError,AttributeError):
+        # A standard OpenCV installation may lack the contrib decoder.
+        texts=[]
     if texts:return texts
     # Damaged thermal print: tiny white holes split black modules. Locate on
     # the native-resolution image, binarize, then close holes in black ink by
@@ -75,6 +101,8 @@ def decode(data):
         else:
             candidate=native
         if repaired_read(candidate): return list(seen)
+        for repaired in restore_faded_qr(candidate):
+            if repaired_read(repaired): return list(seen)
         for scale in [.5,.75,1]:
             scaled=cv2.resize(candidate,None,fx=scale,fy=scale,interpolation=cv2.INTER_AREA)
             for threshold in [180,160,140,200,100]:

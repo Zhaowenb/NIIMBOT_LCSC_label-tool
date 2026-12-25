@@ -268,4 +268,153 @@ class ManagementTests(unittest.TestCase):
         self.assertEqual(results.count(0),1)
         self.assertEqual(self.store.get_import(ident)['payload']['board_count'],sum(results))
 
+    def batch_record(self,rows='C25804,10,SO_TEST,a,1'):
+        data=('Code,Quantity,Order Number,pdi,cc\n'+rows+'\n').encode()
+        record=self.post('imports',{'filename':'receipt.csv','kind':'lcsc',
+                          'data':base64.b64encode(data).decode()}).json['record']
+        return self.run_audit(record['id'])
+
+    def approve_batch(self,record):
+        path='imports/'+record['id']+'/'
+        ids=[row['id'] for row in record['payload']['rows']]
+        response=self.post(path+'approve',{'rows':ids,'note':'核对订单和分袋'})
+        self.assertEqual(response.status_code,200,response.json)
+        return path+'receive',{'rows':ids,'confirmed':True}
+
+    def test_scan_before_import_links_existing_event(self):
+        self.scan()
+        record=self.batch_record()
+        path,body=self.approve_batch(record)
+        self.assertEqual(self.post(path,body).json['matched_rows'],1)
+        self.assertEqual(self.post(path,body).json['duplicate_rows'],1)
+        row=self.store.get_import(record['id'])['payload']['rows'][0]
+        self.assertTrue(row['received'])
+        self.assertEqual(row['matched_events'],[self.store.events('C25804')[0]['id']])
+        self.assertEqual(self.store.item('C25804')['quantity'],10)
+
+    def test_import_before_scan_preserves_distinct_bags_and_orders(self):
+        self.post(*self.approve_batch(self.batch_record()))
+        self.assertTrue(self.scan()['duplicate'])
+        self.assertTrue(self.scan(qty='11')['quantity_conflict'])
+        self.assertEqual(self.scan(pdi='b')['quantity_added'],10)
+        for order,bag in [('SO_TEST',2),('SO_OTHER',1)]:
+            result=self.store.scan(f'{{on:{order},pc:C25804,qty:10,pdi:a,cc:{bag}}}','C25804')
+            self.assertEqual(result['quantity_added'],10)
+        self.assertEqual(self.store.item('C25804')['quantity'],40)
+
+    def test_cross_file_receipt_after_recount_does_not_restock(self):
+        self.post(*self.approve_batch(self.batch_record()))
+        item=self.store.item('C25804')
+        self.store.adjust('C25804',0,'A01','盘点',item['updated'])
+        other=self.batch_record('C25804,10,so_test,A,1')
+        result=self.post(*self.approve_batch(other))
+        self.assertEqual(result.json['matched_rows'],1)
+        self.assertEqual(self.store.item('C25804')['quantity'],0)
+
+    def test_no_order_is_not_automatically_merged(self):
+        self.scan()
+        record=self.batch_record('C25804,10,,a,1')
+        self.assertEqual(self.post(*self.approve_batch(record)).json['added_rows'],1)
+        self.assertEqual(self.store.item('C25804')['quantity'],20)
+
+    def test_unknown_scan_quantity_blocks_order(self):
+        self.scan(qty='')
+        record=self.batch_record()
+        self.assertEqual(record['payload']['summary']['error'],1)
+        self.assertEqual(self.store.item('C25804')['quantity'],0)
+
+    def test_aggregate_scans_match_order_total(self):
+        self.scan()
+        self.scan(pdi='b')
+        record=self.batch_record('C25804,20,so_test,,')
+        self.assertEqual(self.post(*self.approve_batch(record)).json['matched_rows'],1)
+        self.assertEqual(self.store.item('C25804')['quantity'],20)
+
+    def test_ambiguous_split_rows_require_bag_ids(self):
+        rows=self.batch_record('C25804,10,SO_TEST,,\nC25804,10,SO_TEST,,')['payload']
+        self.assertEqual(rows['summary']['error'],2)
+        distinct=self.batch_record('C25804,10,SO_TEST,a,1\nC25804,10,SO_TEST,a,2')
+        self.assertEqual(self.post(*self.approve_batch(distinct)).json['added_rows'],2)
+
+    def test_conflicting_batch_after_approval_rolls_back(self):
+        path,body=self.approve_batch(self.batch_record('C14663,5,SO_TEST,b,1\nC25804,10,SO_TEST,a,1'))
+        self.scan(qty='4')
+        self.assertEqual(self.post(path,body).status_code,400)
+        self.assertIsNone(self.store.item('C14663'))
+        self.assertEqual(self.store.item('C25804')['quantity'],4)
+
+    def test_concurrent_scan_and_import_add_once(self):
+        from concurrent.futures import ThreadPoolExecutor
+        record=self.batch_record()
+        path,body=self.approve_batch(record)
+        version=self.store.get_import(record['id'])['updated']
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            scan=pool.submit(self.scan)
+            receipt=pool.submit(self.store.receive_import,record['id'],body['rows'],'verified',True,version)
+            self.assertEqual(scan.result()['quantity_added']+10*receipt.result()['added_rows'],10)
+        self.assertEqual(self.store.item('C25804')['quantity'],10)
+        self.assertEqual(len(self.store.events('C25804')),1)
+
+    def test_multiple_bags_same_code_do_not_auto_register(self):
+        from unittest.mock import patch
+        with patch('photo_decode.decode',return_value=['{pc:C25804,qty:5,cc:1}','{pc:C25804,qty:5,cc:2}']):
+            self.assertEqual(self.post('decode',{'image':'AAAA'}).status_code,400)
+        self.assertIsNone(self.store.item('C25804'))
+
+    def test_thermal_ink_recovery(self):
+        import qrcode,numpy as np,zxingcpp
+        from photo_decode import restore_faded_qr
+        raw='{on:TEST,pc:C123456,pdi:111,cc:1,qty:10,pm:'+'S'*90+'}'
+        qr=qrcode.QRCode(box_size=20,border=4)
+        qr.add_data(raw)
+        image=np.array(qr.make_image().convert('L'))
+        ink=(image==0)&(np.random.default_rng(8).random(image.shape)<.45)
+        damaged=np.where(ink,30,220).astype('uint8')
+        self.assertFalse(zxingcpp.read_barcodes(damaged))
+        self.assertTrue(any(code.text==raw for im in restore_faded_qr(damaged)
+                            for code in zxingcpp.read_barcodes(im)))
+
+    def test_calibration_preview_matches_b1_packets(self):
+        from printing import print_raster,preview_page,PrinterClient
+        from PIL import Image,ImageOps
+        settings={'offset_x':1.25,'offset_y':-.5}
+        raster=print_raster(None,settings,True)
+        page=preview_page(None,settings,True)
+        self.assertEqual(raster.size,(384,240))
+        self.assertEqual(page.crop((8,0,392,240)).tobytes(),raster.tobytes())
+        packets=list(PrinterClient(None)._encode_image(raster))
+        bits=b''.join(bytes(packet.data[6:]) for packet in packets)
+        decoded=ImageOps.invert(Image.frombytes('1',raster.size,bits).convert('L'))
+        self.assertEqual(decoded.tobytes(),raster.convert('L').tobytes())
+        for x in (110,310):
+            for y in (56,176):
+                self.assertEqual(page.getpixel((x,y)),(0,0,0))
+                self.assertEqual(page.getpixel((x+5,y+5)),(255,255,255))
+
+    def test_settings_mismatch_rejected_before_print(self):
+        from unittest.mock import patch
+        preview=self.post('preview',{'calibration':True}).json
+        with patch('app.print_sheet') as send:
+            response=self.post('print',{'calibration':True,'settings':{**preview['settings'],'offset_x':2}})
+            self.assertEqual(response.status_code,400)
+            send.assert_not_called()
+
+    def test_calibration_job_uses_preview_and_no_inventory(self):
+        from unittest.mock import patch
+        snapshot=self.post('preview',{'calibration':True}).json['settings']
+        with patch('app.print_sheet',return_value={'status':'completed'}) as send:
+            response=self.post('print',{'calibration':True,'settings':snapshot})
+            self.assertEqual(response.status_code,200)
+            self.assertTrue(web.LOCK.acquire(timeout=2))
+            web.LOCK.release()
+            send.assert_called_once_with(None,snapshot,True)
+            self.assertEqual(self.store.list_items(),[])
+
+    def test_offset_clipping_rejected(self):
+        from printing import print_raster
+        labels=[['MMMMMMMMM','0603','C25804']]
+        self.assertEqual(print_raster(labels,{}).size,(384,240))
+        with self.assertRaisesRegex(ValueError,'裁切'):
+            print_raster(labels,{'offset_x':-3})
+
 if __name__=='__main__':unittest.main()

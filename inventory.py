@@ -15,6 +15,38 @@ def next_version(previous):
 
 def encode(value): return json.dumps(value,ensure_ascii=False,sort_keys=True)
 
+def batch_fields(source):
+    return {key:str(source.get(key) or '').strip().upper() for key in ('order','pdi','bag')}
+
+def match_batch(db,code,source,qty,scanning=False):
+    """Match historical ledger entries even after a count adjustment or restart."""
+    incoming=batch_fields(source)
+    if incoming['order'] in ('','-','--','N/A','0','无'):
+        return None
+    matches=[]
+    for event in db.execute("SELECT id,kind,delta,details FROM events WHERE code=? AND kind IN ('scan','import')",(code,)):
+        prior=batch_fields(json.loads(event['details']))
+        if prior['order']!=incoming['order']:
+            continue
+        # A known different line or bag is an independent physical delivery.
+        if any(prior[k] and incoming[k] and prior[k]!=incoming[k] for k in ('pdi','bag')):
+            continue
+        if scanning and event['kind']=='scan':
+            # Existing QR fingerprinting handles exact repeats. Distinct bags
+            # without a shared line and bag identifier must not be merged.
+            if not all(prior[k] and incoming[k] for k in ('pdi','bag')):
+                continue
+        matches.append(event)
+    if not matches:
+        return None
+    unknown=any(e['delta'] is None for e in matches)
+    total=sum(e['delta'] or 0 for e in matches)
+    conflict=unknown or qty is None or total!=qty
+    desc='同订单同料号已有记录（'+('含未知数量' if unknown else str(total)+' 个')+'）'
+    message=desc+('，数量或分袋不明确，未新增库存。请核对订单明细、袋号或实物盘点' if conflict
+                  else '，按同批处理，不重复增加。若为不同批次请先核对明细号和袋号')
+    return {'conflict':conflict,'message':message,'event_ids':[e['id'] for e in matches]}
+
 class Store:
     def __init__(self,path):
         self.path=Path(path)
@@ -43,6 +75,10 @@ class Store:
     def put_product(self,product):
         with self.connect() as db:
             db.execute('UPDATE items SET product=?,updated=? WHERE code=?',(encode(product),now(),product['code']))
+    def check_receipt(self,row):
+        with self.connect() as db:
+            return match_batch(db,row['code'],row['source'],row['quantity'])
+
     def scan(self,raw,code,origin='扫码'):
         fields={m.group(1).lower():m.group(2).strip().strip('"\'') for m in re.finditer(r'''(?:^|[,{])\s*["']?(\w+)["']?\s*:\s*([^,}]*)(?=[,}])''',raw)}
         qty=None
@@ -58,6 +94,11 @@ class Store:
             old=db.execute('SELECT delta FROM events WHERE source_key=?',(fingerprint,)).fetchone()
             if old:
                 return {'registered':True,'duplicate':True,'quantity_added':0,'quantity_conflict':old['delta']!=qty,'code':code}
+            match=match_batch(db,code,details,qty,scanning=True)
+            if match:
+                return {'registered':not match['conflict'],'duplicate':not match['conflict'],
+                        'quantity_added':0,'quantity_conflict':match['conflict'],
+                        'code':code,'batch_message':match['message']}
             db.execute('INSERT INTO events(code,delta,kind,source_key,details,created) VALUES(?,?,?,?,?,?)',(code,qty,'scan',fingerprint,encode(details),now()))
             if qty is not None:db.execute('UPDATE items SET quantity=quantity+?,updated=? WHERE code=?',(qty,now(),code))
             return {'registered':True,'duplicate':False,'quantity_added':qty,'quantity_conflict':False,'code':code}
@@ -137,13 +178,22 @@ class Store:
                 if not row.get('received') and parse_quantity(row['source'].get('quantity'))!=qty:
                     raise ValueError('原始数量格式异常，请修正并重新审核')
                 chosen.append(row)
-            added=0;duplicates=0
+            added=0;duplicates=0;matched=0
             for row in chosen:
                 key='import:'+record['digest']+':'+row['id']
-                if db.execute('SELECT 1 FROM events WHERE source_key=?',(key,)).fetchone():duplicates+=1;continue
+                if row.get('received') or db.execute('SELECT 1 FROM events WHERE source_key=?',(key,)).fetchone():duplicates+=1;continue
                 product=row['product'];code=product['code'];qty=row['quantity']
+                match=match_batch(db,code,row['source'],qty)
+                if match:
+                    if match['conflict']:
+                        raise ValueError(code+' '+match['message'])
+                    row['matched_events']=match['event_ids']
+                    row['received']=True
+                    matched+=1
+                    duplicates+=1
+                    continue
                 db.execute('INSERT INTO items(code,product,quantity,updated) VALUES(?,?,?,?) ON CONFLICT(code) DO UPDATE SET product=excluded.product,quantity=items.quantity+excluded.quantity,updated=excluded.updated',(code,encode(product),qty,now()))
-                db.execute('INSERT INTO events(code,delta,kind,source_key,details,created) VALUES(?,?,?,?,?,?)',(code,qty,'import',key,encode({'file':record['filename'],'row':row['source_row'],'order':row['source'].get('order',''),'note':note or row.get('approval_note','')}),now()))
+                db.execute('INSERT INTO events(code,delta,kind,source_key,details,created) VALUES(?,?,?,?,?,?)',(code,qty,'import',key,encode({'file':record['filename'],'row':row['source_row'],**batch_fields(row['source']),'note':note or row.get('approval_note','')}),now()))
                 row['received']=True;added+=1
             db.execute('UPDATE imports SET state=?,payload=?,updated=? WHERE id=?',('received',encode(payload),next_version(expected),ident))
-            return {'added_rows':added,'duplicate_rows':duplicates}
+            return {'added_rows':added,'duplicate_rows':duplicates,'matched_rows':matched}

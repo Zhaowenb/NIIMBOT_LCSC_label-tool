@@ -29,12 +29,14 @@ function drawQueue() {
   $('add').textContent = selected >= 0 && queue[selected] ? '保存到所选位置' : '加入待打印';
   $('add').disabled = busy; $('lookup').disabled = busy || querying; $('photo').disabled = busy;
 }
+let previewSettings, calibrationSettings;
 async function preview() {
-  const n = ++revision; $('print').disabled = true;
+  previewSettings=null; const n = ++revision; $('print').disabled = true;
   if (!count()) { $('preview').hidden = true; $('empty').hidden = false; return; }
   try {
     const j = await api('preview', { labels: queue.map(x => x?.lines || null) });
     if (n !== revision) return;
+    previewSettings=j.settings;
     $('preview').src = 'data:image/png;base64,' + j.image; $('preview').hidden = false; $('empty').hidden = true; $('print').disabled = busy;
   } catch (e) { msg(e.message, true); }
 }
@@ -55,7 +57,10 @@ async function lookup(raw = $('raw').value, registered = false) {
   querying = true; drawQueue(); msg('正在查询元器件资料…');
   try {
     const j = await api('lookup', { raw });
-    if (j.receipt && !registered) showReceipt(j.receipt);
+    if (j.receipt && !registered) {
+      showReceipt(j.receipt);
+      if (!j.receipt.registered) {msg(j.receipt.batch_message,true);return;}
+    }
     ['line1', 'line2', 'line3'].forEach((id, i) => $(id).value = j.lines[i]);
     draftWarnings = j.warnings || []; $('draftWarning').textContent = draftWarnings.join('；');
     if (draftWarnings.length) msg('已查到资料，请补充确认后点击“加入待打印”：' + draftWarnings.join('；'), true);
@@ -86,11 +91,11 @@ async function followJob(id, snapshot) {
   throw Error('暂时无法确认打印结果，待打印内容已保留。请检查出纸后刷新查看任务状态。');
 }
 async function print() {
-  if (busy || !count()) return;
+  if (busy || !count() || !previewSettings) return;
   const snapshot = structuredClone(queue); setBusy(true); $('print').disabled = true;
   msg('正在打印这一版，等待打印机确认…');
   try {
-    const j = await api('print', { labels: snapshot.map(x => x?.lines || null) });
+    const j = await api('print', { settings:previewSettings, labels: snapshot.map(x => x?.lines || null) });
     localStorage.setItem('b1PendingJob', JSON.stringify({ id: j.id, snapshot }));
     await followJob(j.id, snapshot);
   } catch (e) { msg(e.message, true); }
@@ -104,13 +109,13 @@ function decode(source, w, h) {
 }
 function showReceipt(r) {
   const s=r.quantity_conflict?'二维码已登记，但数量与上次不同，请在库存中核对':r.duplicate?'已入库，此码重复扫描未增加数量':r.quantity_added===null?'已登记物料，数量待补充':`已入库 ${r.quantity_added} 个`;
-  $('receiptState').textContent=r.code+' · '+s;
+  $('receiptState').textContent=r.code+' · '+(r.batch_message||s);
 }
 async function scanned(raw, explicit = false, receipt = null) {
   if (!explicit && raw === lastRaw) { lastSeen = Date.now(); return; }
-  if (querying || busy) return;
+  if (querying || busy) { if(receipt) showReceipt(receipt); return; }
   lastRaw = raw; lastSeen = Date.now(); $('raw').value = raw;
-  try { showReceipt(receipt || await api('scan',{raw})); } catch(e) {msg('入库登记失败：'+e.message,true);return;}
+  try { const result=receipt || await api('scan',{raw}); showReceipt(result); if(!result.registered){msg(result.batch_message,true);return;} } catch(e) {msg('入库登记失败：'+e.message,true);return;}
   navigator.vibrate?.(70); lookup(raw, true);
 }
 $('photo').onchange = async e => {
@@ -132,7 +137,7 @@ $('live').onclick = async () => {
     const tick = () => {
       if (!stream) return;
       const v = $('video');
-      if (v.readyState >= 2 && !busy && !querying && (count() < 4 || selected >= 0)) {
+      if (v.readyState >= 2 && !busy && !querying) {
         const q = decode(v, v.videoWidth, v.videoHeight);
         if (q) scanned(q.data); else if (Date.now() - lastSeen > 1200) lastRaw = '';
       }
@@ -146,7 +151,10 @@ $('add').onclick = async () => { try { await commitDraft(); } catch (e) { msg(e.
 $('remove').onclick = async () => { if (selected >= 0 && !busy) { queue[selected] = null; selected = -1; persist(); drawQueue(); await preview(); } };
 $('clear').onclick = async () => { if (!busy) { queue = [null, null, null, null]; selected = -1; persist(); drawQueue(); await preview(); msg('待打印列表已清空'); } };
 $('new').onclick = () => { selected = -1; ['line1', 'line2', 'line3'].forEach(id => $(id).value = ''); draftWarnings = []; $('draftWarning').textContent = ''; drawQueue(); };
-$('save').onclick = async () => { try { const b = {}; for (const id of ['port', 'density', 'font', 'offset_x', 'offset_y']) b[id] = $(id).value; await api('settings', b); await preview(); msg('打印设置已保存'); } catch (e) { msg(e.message, true); } };
+$('save').onclick = async () => { try { const b = {}; for (const id of ['port', 'density', 'font', 'offset_x', 'offset_y']) b[id] = $(id).value; const saved=await api('settings', b);
+  for(const id of ['offset_x','offset_y']) $(id).value=saved[id];
+  $('calPrint').disabled=$('correct').disabled=true;
+  $('calBox').hidden=true; msg('打印设置已保存'); await preview(); } catch (e) { msg(e.message, true); } };
 $('probe').onclick = async () => { try { msg('正在检测 B1…'); const s = await api('probe', {}); $('printerState').textContent = s.model + ' · ' + s.port + ' · ' + s.paper; msg('B1 和四联纸已确认'); } catch (e) { msg(e.message, true); } };
 (async () => {
   drawQueue();
@@ -166,3 +174,44 @@ $('probe').onclick = async () => { try { msg('正在检测 B1…'); const s = aw
     await preview();
   } catch (e) { msg('连接失败：' + e.message, true); }
 })();
+
+$('calPreview').onclick=async()=>{
+  try {
+    const res=await api('preview',{calibration:true});
+    if(busy)return;
+    $('correct').disabled=true;
+    calibrationSettings=res.settings;
+    $('calImage').src='data:image/png;base64,'+res.image;
+    $('calBox').hidden=false;
+    $('calPrint').disabled=false;
+    msg('校准页使用已保存偏移 '+res.settings.offset_x+' / '+res.settings.offset_y+' mm');
+  }catch(e){msg(e.message,true);}
+};
+$('calPrint').onclick=async()=>{
+  if(busy || querying || !confirm('打印一版校准页？待打印标签会保留。'))return;
+  setBusy(true);
+  try {
+    $('calPreview').disabled=true;
+    const job=await api('print',{calibration:true,settings:calibrationSettings});
+    for(let i=0;i<90;i++){
+      await new Promise(resolve=>setTimeout(resolve,1000));
+      const state=await api('jobs/'+job.id);
+      if(state.status==='completed'){
+        $('correct').disabled=false;
+        msg('校准页已打印，请测量十字中心的偏差。');return;
+      }
+      if(state.status!=='printing')throw Error(state.error||'任务状态未知，请检查出纸');
+    }
+    throw Error('等待校准超时，请检查出纸');
+  }catch(e){msg(e.message,true);}
+  finally{$('calPreview').disabled=false;setBusy(false);}
+};
+$('correct').onclick=()=>{
+  const offsets=['errorX','errorY'].map((id,i)=>
+    Math.round((calibrationSettings[['offset_x','offset_y'][i]]-$(id).valueAsNumber)*8)/8);
+  if(offsets.some(v=>!Number.isFinite(v)||Math.abs(v)>3)){
+    msg('请填写两项偏差，校正后的偏移须在 ±3 mm 内。',true);return;
+  }
+  [$('offset_x').value,$('offset_y').value]=offsets;
+  msg('已填入校正值，请保存后重新试印。');
+};

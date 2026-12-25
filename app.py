@@ -18,7 +18,7 @@ from inventory import Store, now
 import import_review
 from flask import Flask, request, jsonify, send_from_directory, abort
 import qrcode
-from printing import render, print_sheet, probe, ports
+from printing import preview_page, print_raster, print_sheet, probe, ports
 from label_format import normalize, SCHEMA
 
 app = Flask(__name__, static_folder='static')
@@ -164,7 +164,7 @@ def decode_photo():
     for text in results:
         try:
             code=parse_code(text)
-            if code not in [x['code'] for x in valid]: valid.append({'code':code,'raw':text})
+            if text not in [x['raw'] for x in valid]: valid.append({'code':code,'raw':text})
         except ValueError: pass
     if not valid:
         # Keep only the most recent failed sample on this PC for diagnosis.
@@ -320,33 +320,42 @@ def compare_import_part(ident):
 
 @app.post('/api/preview')
 def preview():
-    im=render(request.json['labels'],SETTINGS); b=io.BytesIO();im.save(b,format='PNG')
-    return jsonify(image=base64.b64encode(b.getvalue()).decode())
+    snapshot=dict(SETTINGS)
+    im=preview_page(request.json.get('labels'),snapshot,request.json.get('calibration') is True); b=io.BytesIO();im.save(b,format='PNG')
+    return jsonify(settings=snapshot,image=base64.b64encode(b.getvalue()).decode())
 
 @app.post('/api/settings')
 def settings():
+    global SETTINGS
+    updated=dict(SETTINGS)
     b=request.json
     for k,lo,hi in [('density',1,5),('font',14,26),('offset_x',-3,3),('offset_y',-3,3)]:
         v=float(b.get(k,SETTINGS[k]))
         if not lo <= v <= hi: raise ValueError('设置超出范围：'+k)
-        SETTINGS[k]=int(v) if k in ('density','font') else v
+        updated[k]=int(v) if k in ('density','font') else round(v*8)/8
     port=str(b.get('port',SETTINGS['port']))
     if port and port not in [p['port'] for p in ports()]: raise ValueError('串口不存在')
-    SETTINGS['port']=port
-    (DATA/'settings.json').write_text(json.dumps(SETTINGS),encoding='utf-8')
+    updated['port']=port
+    (DATA/'settings.json').write_text(json.dumps(updated),encoding='utf-8')
+    SETTINGS=updated
     return jsonify(SETTINGS)
 
 @app.post('/api/print')
 def print_api():
-    labels=request.json['labels'];render(labels,SETTINGS)
-    signature=json.dumps(labels)
+    calibration=request.json.get('calibration') is True
+    labels=None if calibration else request.json.get('labels')
+    snapshot=dict(SETTINGS)
+    if request.json.get('settings')!=snapshot:
+        raise ValueError('打印设置已经变化，请重新预览后打印')
+    print_raster(labels,snapshot,calibration)
+    signature=json.dumps([calibration,labels,snapshot],sort_keys=True)
     if LAST_PRINT['signature']==signature and time.monotonic()-LAST_PRINT['time']<8:
         raise ValueError('刚刚已提交相同标签，请等待 8 秒后再重打')
     if not LOCK.acquire(blocking=False): raise ValueError('打印机正在处理上一组标签')
     ident=secrets.token_hex(8);JOBS[ident]={'status':'printing'}
     LAST_PRINT.update(signature=signature,time=time.monotonic())
     def run():
-        try: JOBS[ident]=print_sheet(labels,dict(SETTINGS))
+        try: JOBS[ident]=print_sheet(labels,snapshot,calibration)
         except Exception as e: JOBS[ident]={'status':'error','error':str(e)}
         finally: LOCK.release()
     threading.Thread(target=run,daemon=True).start()
