@@ -108,9 +108,12 @@ def choose_sheet(book,selected=None):
     return name,index,mapping
 
 def quantity(v):
-    s=text(v).replace(',','').replace('，','').replace(' ','')
-    if not re.fullmatch(r'\d+(?:\.0+)?',s):return None
-    n=int(Decimal(s));return n if 0<n<=1000000000 else None
+    s=text(v).replace('，', ',')
+    # Only accept whole units, with optional standard thousands groups.
+    if not re.fullmatch(r'(?:[0-9]+|[1-9][0-9]{0,2}(?:,[0-9]{3})+)(?:\.0+)?',s):
+        return None
+    n=Decimal(s.replace(',',''))
+    return int(n) if 0<n<=1000000000 else None
 
 def references(value):
     refs=[]
@@ -258,7 +261,21 @@ def compare_alternative(target,candidate):
     rejected=any(x['state']=='fail' for x in checks)
     return {'code':candidate['code'],'model':candidate.get('model',''),'lines':candidate.get('lines',[]),'checks':checks,'state':'不匹配' if rejected else '参数初筛可比，待人工确认','rejected':rejected,'datasheet':candidate.get('datasheet','')}
 
+def invalidate_review(payload):
+    for field in ('reviewed_at','summary','shortage_total','interrupted'):
+        payload.pop(field,None)
+    for row in payload['rows']:
+        if row.get('received'):
+            continue
+        if not row.get('inferred_quantity'):
+            row['quantity']=quantity(row['source'].get('quantity'))
+        for field in ('approved','approved_at','approval_note','status','stock',
+                      'required','total_required','shortage','product','alternatives'):
+            row.pop(field,None)
+        row['issues']=[]
+
 def review(payload,kind,lookup,store,progress=lambda i,n:None):
+    invalidate_review(payload)
     rows=payload['rows'];refs=Counter(r for row in rows if not row['excluded'] for r in row['refs']);codes=Counter(row['code'] for row in rows if row['code'] and not row['excluded'])
     multiplier=payload.get('board_count',1) if kind=='bom' else 1
     if not isinstance(multiplier,int) or not 1<=multiplier<=10000:raise ValueError('制作套数必须为 1 到 10000 的整数')
@@ -308,5 +325,5 @@ def review(payload,kind,lookup,store,progress=lambda i,n:None):
         row['status']='error' if any(x['level']=='error' for x in row['issues']) else 'review' if row['issues'] else 'pass'
         progress(i+1,len(rows))
     payload['summary']={k:sum(r['status']==k for r in rows) for k in ('pass','review','error','excluded')}
-    payload['shortage_total']=sum(r.get('shortage',0) for r in rows)
+    payload['shortage_total']=sum(r.get('shortage',0) for r in rows if not r['excluded'])
     return payload

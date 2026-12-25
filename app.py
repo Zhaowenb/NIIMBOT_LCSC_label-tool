@@ -221,15 +221,15 @@ def import_detail(ident):
         if running:record['audit_progress']=running
         else:
             record['payload']['interrupted']='上次审核因服务重启或中断而未完成，请重新执行'
-            STORE.update_import(ident,record['payload'],'parsed');record=STORE.get_import(ident)
+            STORE.update_import(ident,record['payload'],'parsed',record['updated']);record=STORE.get_import(ident)
     return jsonify(record)
 
 def mutable_import(ident,allow_received=False):
     record=STORE.get_import(ident)
     expected=(request.get_json(silent=True) or {}).get('expected_updated')
-    if expected and expected!=record['updated']:raise ValueError('此清单已在其他页面更新，请重新打开后再操作')
+    if expected!=record['updated']:raise ValueError('此清单已在其他页面更新，请重新打开后再操作')
     if record['state']=='reviewing':raise ValueError('正在审核，请等待完成')
-    if record['state']=='received' and not allow_received:raise ValueError('该清单已有入库记录，不能重新映射整表；未入库行仍可单独修正')
+    if not allow_received and any(r.get('received') for r in record['payload']['rows']):raise ValueError('该清单已有入库记录，不能重新映射整表；未入库行仍可单独修正')
     return record
 
 @app.post('/api/imports/<ident>/mapping')
@@ -237,7 +237,7 @@ def remap_import(ident):
     record=mutable_import(ident);b=request.json
     source=(DATA/'imports'/(ident+'.source')).read_bytes()
     payload=import_review.parse(import_review.sheets(source,record['filename']),record['kind'],b.get('sheet'),b.get('mapping'),b.get('header_row'))
-    STORE.update_import(ident,payload,'parsed')
+    STORE.update_import(ident,payload,'parsed',record['updated'])
     return jsonify(STORE.get_import(ident))
 
 @app.post('/api/imports/<ident>/row')
@@ -254,9 +254,8 @@ def edit_import_row(ident):
     row['inferred_quantity']=False
     row['excluded']=b.get('excluded') is True
     # Any edit invalidates the entire review, including repeated refs/stock allocation.
-    for r in payload['rows']:
-        if not r.get('received'):r.pop('approved',None);r.pop('approved_at',None);r.pop('approval_note',None)
-    STORE.update_import(ident,payload,'parsed')
+    import_review.invalidate_review(payload)
+    STORE.update_import(ident,payload,'parsed',record['updated'])
     return jsonify(STORE.get_import(ident))
 
 @app.post('/api/imports/<ident>/review')
@@ -266,17 +265,24 @@ def audit_import(ident):
     if isinstance(boards,bool) or not isinstance(boards,int) or not 1<=boards<=10000:raise ValueError('制作套数应为 1 到 10000 的整数')
     if not AUDIT_LOCK.acquire(blocking=False):raise ValueError('已有审核任务正在进行，请稍后再试')
     job_id=secrets.token_hex(12);payload=record['payload'];payload['board_count']=boards
-    for r in payload['rows']:
-        if not r.get('received'):r.pop('approved',None);r.pop('approved_at',None);r.pop('approval_note',None)
+    import_review.invalidate_review(payload)
     AUDIT_JOBS[job_id]={'status':'running','done':0,'total':len(payload['rows']),'import_id':ident}
-    STORE.update_import(ident,payload,'reviewing')
+    try:
+        version=STORE.update_import(ident,payload,'reviewing',record['updated'])
+    except Exception:
+        AUDIT_JOBS.pop(job_id,None)
+        AUDIT_LOCK.release()
+        raise
     def run():
         try:
             result=import_review.review(payload,record['kind'],lookup,STORE,lambda i,n:AUDIT_JOBS[job_id].update(done=i,total=n))
-            result['reviewed_at']=now();STORE.update_import(ident,result,'reviewed')
+            result['reviewed_at']=now();STORE.update_import(ident,result,'reviewed',version)
             AUDIT_JOBS[job_id]['status']='completed'
         except Exception as e:
-            STORE.update_import(ident,payload,'parsed');AUDIT_JOBS[job_id].update(status='error',error=str(e))
+            try:
+                STORE.update_import(ident,payload,'parsed',version)
+            finally:
+                AUDIT_JOBS[job_id].update(status='error',error=str(e))
         finally:AUDIT_LOCK.release()
     threading.Thread(target=run,daemon=True).start()
     return jsonify(id=job_id)
@@ -286,22 +292,23 @@ def audit_job(ident):return jsonify(AUDIT_JOBS.get(ident,{'status':'missing'}))
 
 @app.post('/api/imports/<ident>/approve')
 def approve_import(ident):
-    record=mutable_import(ident)
-    if record['state'] not in ('reviewed','approved'):raise ValueError('请先执行资料审核')
+    record=mutable_import(ident,True)
+    if record['state'] not in ('reviewed','approved','received'):raise ValueError('请先执行资料审核')
     b=request.json;selected=b.get('rows',[]);note=str(b.get('note','')).strip()[:1000]
     chosen=[r for r in record['payload']['rows'] if r['id'] in selected]
     if not chosen:raise ValueError('请先选择要确认的行')
     for row in chosen:
+        if row.get('received'):raise ValueError('已入库行的确认记录不能修改')
         if row.get('excluded') or any(x['level']=='error' for x in row.get('issues',[])):raise ValueError('含错误或排除行，不能审核通过')
         if any(x['level'] in ('manual','warning') for x in row.get('issues',[])) and not note:raise ValueError('有提示或待人工检查项，请填写核对结论')
     for row in chosen:row.update(approved=True,approved_at=now(),approval_note=note)
-    STORE.update_import(ident,record['payload'],'approved')
+    STORE.update_import(ident,record['payload'],'approved',record['updated'])
     return jsonify(STORE.get_import(ident))
 
 @app.post('/api/imports/<ident>/receive')
 def receive_import(ident):
     b=request.json
-    return jsonify(STORE.receive_import(ident,b.get('rows',[]),str(b.get('note',''))[:1000],b.get('confirmed') is True))
+    return jsonify(STORE.receive_import(ident,b.get('rows',[]),str(b.get('note',''))[:1000],b.get('confirmed') is True,b.get('expected_updated')))
 
 @app.post('/api/imports/<ident>/compare')
 def compare_import_part(ident):

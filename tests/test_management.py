@@ -27,7 +27,11 @@ class ManagementTests(unittest.TestCase):
         web.lookup=self.original_lookup
         assert Path(self.folder.name).resolve().is_relative_to(TEST_ROOT.resolve())
         self.folder.cleanup()
-    def post(self,path,body):return self.client.post('/api/'+path,json=body,headers=self.headers)
+    def post(self,path,body):
+        if path.startswith('imports/'):
+            record=self.store.get_import(path.split('/')[1])
+            body={'expected_updated':record['updated'],**body}
+        return self.client.post('/api/'+path,json=body,headers=self.headers)
     def scan(self,code='C25804',qty='10',pdi='a'):
         return self.store.scan('{on:SO_TEST,pc:'+code+',qty:'+qty+',pdi:'+pdi+',cc:1}',code)
     def test_scan_is_durable_and_idempotent(self):
@@ -154,5 +158,114 @@ class ManagementTests(unittest.TestCase):
         self.assertEqual(self.post('imports/'+ident+'/approve',{'rows':[second]}).status_code,200)
         self.assertEqual(self.post('imports/'+ident+'/receive',{'rows':[second],'confirmed':True}).status_code,200)
         self.assertEqual(self.store.item('C25804')['quantity'],10);self.assertEqual(self.store.item('C14663')['quantity'],20)
+
+    def test_excluded_rows_drop_stale_shortage(self):
+        ident,_=self.upload('bom')
+        payload=self.run_audit(ident)['payload']
+        self.assertEqual(payload['shortage_total'],10)
+        row=payload['rows'][0]
+        edited=self.post('imports/'+ident+'/row',{'id':row['id'],'excluded':True}).json['payload']
+        self.assertNotIn('shortage_total',edited)
+        self.assertNotIn('product',edited['rows'][0])
+        result=self.run_audit(ident)['payload']
+        self.assertEqual(result['shortage_total'],0)
+        self.assertEqual(result['summary']['excluded'],1)
+        self.assertNotIn('shortage',result['rows'][0])
+
+    def test_failed_lookup_clears_previous_metrics(self):
+        ident,_=self.upload('bom')
+        self.run_audit(ident)
+        def fail(code):
+            raise ValueError('offline')
+        web.lookup=fail
+        payload=self.run_audit(ident)['payload']
+        self.assertEqual(payload['summary']['error'],1)
+        for field in ('shortage','stock','required','total_required'):
+            self.assertNotIn(field,payload['rows'][0])
+
+    def test_received_rows_stay_locked_after_review(self):
+        ident,_=self.upload()
+        row=self.run_audit(ident)['payload']['rows'][0]['id']
+        path='imports/'+ident+'/'
+        self.post(path+'approve',{'rows':[row],'note':'first'})
+        self.post(path+'receive',{'rows':[row],'confirmed':True})
+        self.run_audit(ident)
+        for action,body in [('mapping',{'mapping':{'code':0,'quantity':1}}),
+                            ('approve',{'rows':[row],'note':'second'}),
+                            ('row',{'id':row,'source':{'quantity':'99'}})]:
+            self.assertEqual(self.post(path+action,body).status_code,400)
+        saved=self.store.get_import(ident)['payload']['rows'][0]
+        self.assertTrue(saved['received'])
+        self.assertEqual(saved['approval_note'],'first')
+        self.assertEqual(self.store.item('C25804')['quantity'],10)
+        self.assertEqual(len(self.store.events('C25804')),1)
+
+    def test_strict_quantity_groups_and_bounds(self):
+        for value,n in [('1,000',1000),('1，000，000',1000000),(' 10.00 ',10),
+                        (12.0,12),('1,000,000,000',1000000000)]:
+            self.assertEqual(review.quantity(value),n)
+        for value in ('1,5','1 2','0,500','1,,000','12,34,567','1.2','1e3',
+                      '1,000,000,001',0,True,None,'=10'):
+            self.assertIsNone(review.quantity(value),value)
+
+    def test_malformed_quantity_blocks_approval(self):
+        ident,_=self.upload()
+        path='imports/'+ident+'/'
+        row=self.store.get_import(ident)['payload']['rows'][0]['id']
+        self.post(path+'row',{'id':row,'source':{'quantity':'1,5'}})
+        self.assertEqual(self.run_audit(ident)['payload']['summary']['error'],1)
+        self.assertEqual(self.post(path+'approve',{'rows':[row]}).status_code,400)
+        self.assertIsNone(self.store.item('C25804'))
+
+    def test_legacy_invalid_quantity_cannot_be_received(self):
+        ident,_=self.upload()
+        record=self.run_audit(ident)
+        row=record['payload']['rows'][0]
+        row['source']['quantity']='1,0'
+        row['approved']=True
+        self.store.update_import(ident,record['payload'],'approved',record['updated'])
+        response=self.post('imports/'+ident+'/receive',{'rows':[row['id']],'confirmed':True})
+        self.assertEqual(response.status_code,400)
+        self.assertIsNone(self.store.item('C25804'))
+        self.assertEqual(self.run_audit(ident)['payload']['summary']['error'],1)
+
+    def test_power_preserves_significant_zeroes(self):
+        from label_format import power
+        for value,expected in [('100mW','0.1W'),('1000mW','1W'),('10000mW','10W'),
+                               ('100000mW','100W'),('2.5mW','0.0025W'),('20W','20W')]:
+            self.assertEqual(power(value),expected)
+
+    def test_stale_or_missing_version_cannot_mutate_import(self):
+        ident,_=self.upload()
+        path='imports/'+ident+'/'
+        record=self.run_audit(ident)
+        row=record['payload']['rows'][0]['id']
+        self.post(path+'approve',{'rows':[row]})
+        for action in ('row','mapping','review','approve','receive'):
+            body={'id':row,'rows':[row],'confirmed':True,'source':{'quantity':'999'}}
+            for version in ({},{'expected_updated':record['updated']}):
+                r=self.client.post('/api/'+path+action,json={**body,**version},headers=self.headers)
+                self.assertEqual(r.status_code,400,action)
+                self.assertIn('清单',r.json['error'])
+        self.assertEqual(self.store.get_import(ident)['state'],'approved')
+        self.assertIsNone(self.store.item('C25804'))
+
+    def test_concurrent_writers_only_one_can_commit(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Barrier
+        ident,_=self.upload()
+        record=self.store.get_import(ident)
+        barrier=Barrier(2)
+        def write(n):
+            barrier.wait()
+            try:
+                self.store.update_import(ident,{**record['payload'],'board_count':n},'parsed',record['updated'])
+                return n
+            except ValueError:
+                return 0
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results=list(pool.map(write,[2,3]))
+        self.assertEqual(results.count(0),1)
+        self.assertEqual(self.store.get_import(ident)['payload']['board_count'],sum(results))
 
 if __name__=='__main__':unittest.main()

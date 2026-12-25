@@ -3,11 +3,16 @@ import sqlite3
 import json
 import re
 import hashlib
-from datetime import datetime,timezone
+from datetime import datetime,timezone,timedelta
+from import_review import quantity as parse_quantity
 from pathlib import Path
 from contextlib import contextmanager
 
 def now(): return datetime.now(timezone.utc).isoformat()
+def next_version(previous):
+    # Windows can return the same timestamp for consecutive writes.
+    return max(datetime.now(timezone.utc), datetime.fromisoformat(previous)+timedelta(microseconds=1)).isoformat()
+
 def encode(value): return json.dumps(value,ensure_ascii=False,sort_keys=True)
 
 class Store:
@@ -98,15 +103,24 @@ class Store:
     def list_imports(self):
         with self.connect() as db:
             return [dict(r) for r in db.execute('SELECT id,filename,kind,state,created,updated FROM imports ORDER BY created DESC LIMIT 50')]
-    def update_import(self,ident,payload,state):
-        with self.connect() as db:db.execute('UPDATE imports SET payload=?,state=?,updated=? WHERE id=?',(encode(payload),state,now(),ident))
-    def receive_import(self,ident,selected,note,confirmed):
+    def update_import(self,ident,payload,state,expected):
+        with self.connect() as db:
+            updated=next_version(expected)
+            changed=db.execute('UPDATE imports SET payload=?,state=?,updated=? WHERE id=? AND updated=?',
+                               (encode(payload),state,updated,ident,expected))
+            if changed.rowcount!=1:
+                raise ValueError('清单版本已变化，请重新打开后再操作')
+            return updated
+
+    def receive_import(self,ident,selected,note,confirmed,expected):
         if not confirmed:raise ValueError('请确认选中的物料已经实际到货')
         if not selected or not isinstance(selected,list):raise ValueError('请至少选择一行已审核物料')
         with self.connect() as db:
             db.execute('BEGIN IMMEDIATE')
             record=db.execute('SELECT * FROM imports WHERE id=?',(ident,)).fetchone()
             if not record:raise ValueError('导入记录不存在')
+            if expected!=record['updated']:
+                raise ValueError('清单版本已变化，请重新打开后再入库')
             if record['kind']!='lcsc':raise ValueError('BOM 是需求清单，请通过扫码或到货清单登记现货')
             if record['state'] not in ('reviewed','approved','received'):raise ValueError('请先完成资料审核')
             payload=json.loads(record['payload']);rows={r['id']:r for r in payload['rows']}
@@ -120,6 +134,8 @@ class Store:
                 if any(x['level'] in ('warning','manual') for x in row.get('issues',[])) and not str(note or row.get('approval_note','')).strip():raise ValueError('选中行仍有提示，请填写人工审核说明')
                 qty=row.get('quantity')
                 if not isinstance(qty,int) or qty<=0:raise ValueError('入库数量无效')
+                if not row.get('received') and parse_quantity(row['source'].get('quantity'))!=qty:
+                    raise ValueError('原始数量格式异常，请修正并重新审核')
                 chosen.append(row)
             added=0;duplicates=0
             for row in chosen:
@@ -129,5 +145,5 @@ class Store:
                 db.execute('INSERT INTO items(code,product,quantity,updated) VALUES(?,?,?,?) ON CONFLICT(code) DO UPDATE SET product=excluded.product,quantity=items.quantity+excluded.quantity,updated=excluded.updated',(code,encode(product),qty,now()))
                 db.execute('INSERT INTO events(code,delta,kind,source_key,details,created) VALUES(?,?,?,?,?,?)',(code,qty,'import',key,encode({'file':record['filename'],'row':row['source_row'],'order':row['source'].get('order',''),'note':note or row.get('approval_note','')}),now()))
                 row['received']=True;added+=1
-            db.execute('UPDATE imports SET state=?,payload=?,updated=? WHERE id=?',('received',encode(payload),now(),ident))
+            db.execute('UPDATE imports SET state=?,payload=?,updated=? WHERE id=?',('received',encode(payload),next_version(expected),ident))
             return {'added_rows':added,'duplicate_rows':duplicates}

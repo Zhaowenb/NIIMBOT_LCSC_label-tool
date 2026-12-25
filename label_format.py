@@ -2,16 +2,16 @@
 import re
 from decimal import Decimal
 
-SCHEMA = 3
+SCHEMA = 4
 
 def compact(value):
     return str(value or '').replace('μ', 'µ').strip()
 
 def power(value):
     value = compact(value)
-    m = re.fullmatch(r'([\d.]+)mW', value)
+    m = re.fullmatch(r'(\d+(?:\.\d+)?)mW', value)
     if m:
-        return f'{Decimal(m[1])/1000:f}'.rstrip('0').rstrip('.')+'W'
+        return format((Decimal(m[1])/1000).normalize(), 'f')+'W'
     return value
 
 def normalize(p):
