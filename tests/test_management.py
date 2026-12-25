@@ -1,0 +1,158 @@
+import sys,os,tempfile,json,base64,time,unittest
+from pathlib import Path
+ROOT=Path(__file__).resolve().parents[1]
+sys.path.insert(0,str(ROOT))
+TEST_ROOT=ROOT/'.test-data'
+TEST_ROOT.mkdir(exist_ok=True)
+SESSION=tempfile.TemporaryDirectory(prefix='management-',dir=TEST_ROOT)
+assert Path(SESSION.name).resolve().is_relative_to(TEST_ROOT.resolve())
+os.environ['B1_DATA_DIR']=SESSION.name
+import app as web
+from inventory import Store
+from label_format import normalize
+import import_review as review
+
+def product(code):
+    return normalize(json.loads((ROOT/'research'/(code+'.json')).read_text(encoding='utf-8'))['result'])
+
+class ManagementTests(unittest.TestCase):
+    def setUp(self):
+        self.folder=tempfile.TemporaryDirectory(dir=SESSION.name)
+        self.store=Store(Path(self.folder.name)/'test.sqlite3')
+        web.STORE=self.store
+        self.original_lookup=web.lookup
+        web.lookup=product
+        self.client=web.app.test_client();self.headers={'X-Pairing-Key':web.TOKEN}
+    def tearDown(self):
+        web.lookup=self.original_lookup
+        assert Path(self.folder.name).resolve().is_relative_to(TEST_ROOT.resolve())
+        self.folder.cleanup()
+    def post(self,path,body):return self.client.post('/api/'+path,json=body,headers=self.headers)
+    def scan(self,code='C25804',qty='10',pdi='a'):
+        return self.store.scan('{on:SO_TEST,pc:'+code+',qty:'+qty+',pdi:'+pdi+',cc:1}',code)
+    def test_scan_is_durable_and_idempotent(self):
+        self.assertEqual(self.scan()['quantity_added'],10)
+        self.assertTrue(self.scan()['duplicate'])
+        self.assertTrue(self.scan(qty='99')['quantity_conflict'])
+        self.scan(pdi='b')
+        self.assertEqual(self.store.item('C25804')['quantity'],20)
+        self.assertEqual(len(self.store.events('C25804')),2)
+    def test_parallel_scan_cannot_double_stock(self):
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            results=list(pool.map(lambda _:self.scan(),range(16)))
+        self.assertEqual(sum(not x['duplicate'] for x in results),1)
+        self.assertEqual(self.store.item('C25804')['quantity'],10)
+    def test_missing_quantity_can_be_reconciled_with_history(self):
+        self.scan(qty='')
+        item=self.store.item('C25804');self.assertEqual(item['pending'],1)
+        self.store.adjust('C25804',23,'A01','实物盘点',item['updated'])
+        result=self.store.item('C25804');self.assertEqual(result['quantity'],23);self.assertEqual(result['pending'],0)
+        self.assertEqual(self.store.events('C25804')[-1]['delta'],None)
+        with self.assertRaises(ValueError):self.store.adjust('C25804',24,'A01','旧页面提交',item['updated'])
+    def test_receipt_does_not_depend_on_label_queue(self):
+        raw='{on:SO_TEST,pc:C25804,qty:10,pdi:new,cc:1}'
+        r=self.post('scan',{'raw':raw});self.assertEqual(r.status_code,200)
+        self.assertEqual(self.store.item('C25804')['quantity'],10)
+        self.assertEqual(self.post('scan',{'raw':raw}).json['duplicate'],True)
+    def test_bom_aggregates_demand_and_does_not_create_stock(self):
+        self.scan(qty='20');self.store.put_product(product('C25804'))
+        data='LCSC Part #,Manufacturer Part,Footprint,Quantity,Designator,Value\nC25804,0603WAF1002T5E,R0603,6,R1-R6,10k\nC25804,0603WAF1002T5E,R0603,6,R7-R12,10k\n'.encode()
+        p=review.parse(review.sheets(data,'bom.csv'),'bom');p['board_count']=2
+        p=review.review(p,'bom',product,self.store)
+        self.assertEqual(sum(r['required'] for r in p['rows']),24)
+        self.assertEqual(p['shortage_total'],4)
+        self.assertEqual(self.store.item('C25804')['quantity'],20)
+        self.assertEqual(p['summary']['error'],0)
+    def test_bad_model_package_and_refs_are_errors(self):
+        data='立创编号,型号,封装,数量,位号\nC25804,wrong,0805,2,"R1,R1"\n'.encode()
+        p=review.review(review.parse(review.sheets(data,'bom.csv'),'bom'),'bom',product,self.store)
+        messages=' '.join(x['message'] for x in p['rows'][0]['issues'])
+        for expected in ('型号','封装','重复位号'):self.assertIn(expected,messages)
+    def test_parameter_units_and_alternative_type(self):
+        self.assertEqual(review.scalar('4k7','resistance'),review.scalar('4.7kΩ','resistance'))
+        self.assertEqual(review.scalar('0.1uF','capacitance'),review.scalar('100nF','capacitance'))
+        self.assertIsNone(review.scalar('104','capacitance'))
+        self.assertEqual(review.scalar('±0.1%','tolerance'),review.scalar('0.1%','tolerance'))
+        compared=review.compare_alternative(product('C25804'),product('C844890'))
+        self.assertTrue(compared['rejected'])
+        self.assertTrue(any(c['field']=='resistor_type' and c['state']=='fail' for c in compared['checks']))
+    def test_unknown_type_does_not_claim_a_safe_replacement(self):
+        p=product('C25804');p['attributes']={k:v for k,v in p['attributes'].items() if k not in ('Type','电阻类型')}
+        compared=review.compare_alternative(p,product('C25804'))
+        self.assertTrue(any(c['state']=='manual' and c['field']=='resistor_type' for c in compared['checks']))
+        self.assertIn('待人工',compared['state'])
+    def test_gbk_and_html_xls_exports(self):
+        data='商品编号,商品型号,封装,采购数量\nC25804,0603WAF1002T5E,0603,100\n'.encode('gb18030')
+        self.assertEqual(review.parse(review.sheets(data,'lcsc.csv'),'lcsc')['rows'][0]['quantity'],100)
+        html='<html><table><tr><th>商品编号</th><th>数量</th></tr><tr><td>C25804</td><td>20</td></tr></table></html>'.encode()
+        self.assertEqual(review.parse(review.sheets(html,'export.xls'),'lcsc')['rows'][0]['code'],'C25804')
+    def test_formula_quantity_is_never_evaluated(self):
+        p=review.parse(review.sheets(b'Code,Quantity\nC25804,=1+2\n','file.csv'),'lcsc',mapping_override={'code':0,'quantity':1})
+        self.assertIsNone(p['rows'][0]['quantity'])
+    def upload(self,kind='lcsc'):
+        data=b'Code,Quantity,Model,Footprint\nC25804,10,0603WAF1002T5E,0603\n'
+        r=self.post('imports',{'filename':'receipt.csv','kind':kind,'data':base64.b64encode(data).decode()})
+        self.assertEqual(r.status_code,200,r.json)
+        ident=r.json['record']['id']
+        r=self.post('imports/'+ident+'/mapping',{'mapping':{'code':0,'quantity':1,'model':2,'package':3}})
+        self.assertEqual(r.status_code,200,r.json)
+        return ident,data
+    def run_audit(self,ident):
+        r=self.post('imports/'+ident+'/review',{'board_count':1});self.assertEqual(r.status_code,200,r.json)
+        for _ in range(100):
+            s=self.client.get('/api/audits/'+r.json['id'],headers=self.headers).json
+            if s['status']!='running':break
+            time.sleep(.01)
+        self.assertEqual(s['status'],'completed',s)
+        return self.store.get_import(ident)
+    def test_approval_receipt_and_repeat_import(self):
+        ident,data=self.upload();record=self.run_audit(ident);row=record['payload']['rows'][0]['id']
+        self.assertEqual(self.post('imports/'+ident+'/receive',{'rows':[row],'confirmed':True}).status_code,400)
+        self.assertEqual(self.post('imports/'+ident+'/approve',{'rows':[row],'note':''}).status_code,200)
+        self.assertEqual(self.post('imports/'+ident+'/receive',{'rows':[row],'confirmed':False}).status_code,400)
+        r=self.post('imports/'+ident+'/receive',{'rows':[row],'confirmed':True});self.assertEqual(r.status_code,200,r.json)
+        self.assertEqual(self.store.item('C25804')['quantity'],10)
+        r=self.post('imports/'+ident+'/receive',{'rows':[row],'confirmed':True});self.assertEqual(r.json['duplicate_rows'],1)
+        self.assertEqual(self.store.item('C25804')['quantity'],10)
+        repeated=self.post('imports',{'filename':'another-name.csv','kind':'lcsc','data':base64.b64encode(data).decode()})
+        self.assertEqual(repeated.json['record']['id'],ident);self.assertTrue(repeated.json['duplicate'])
+    def test_bom_cannot_be_received_as_physical_stock(self):
+        ident,_=self.upload('bom');record=self.run_audit(ident);row=record['payload']['rows'][0]['id']
+        self.assertEqual(self.post('imports/'+ident+'/receive',{'rows':[row],'confirmed':True}).status_code,400)
+        self.assertIsNone(self.store.item('C25804'))
+    def test_edit_invalidates_prior_approval(self):
+        ident,_=self.upload();record=self.run_audit(ident);row=record['payload']['rows'][0]['id']
+        self.post('imports/'+ident+'/approve',{'rows':[row]})
+        self.assertEqual(self.post('imports/'+ident+'/row',{'id':row,'source':{'quantity':'11'}}).status_code,200)
+        self.assertEqual(self.store.get_import(ident)['state'],'parsed')
+        self.assertEqual(self.post('imports/'+ident+'/receive',{'rows':[row],'confirmed':True}).status_code,400)
+    def test_unauthorized_scan_cannot_change_inventory(self):
+        r=self.client.post('/api/scan',json={'raw':'C25804'})
+        self.assertEqual(r.status_code,403);self.assertIsNone(self.store.item('C25804'))
+    def test_xlsx_and_multiple_worksheet_mapping(self):
+        book=review.sheets((ROOT/'tests/exports-fixture.xlsx').read_bytes(),'EasyEDA.xlsx')
+        self.assertEqual(set(book),{'EasyEDA','LCSC'})
+        bom=review.parse(book,'bom',sheet='EasyEDA');self.assertEqual(len(bom['rows']),3)
+        self.assertEqual(bom['rows'][0]['quantity'],2)
+        purchase=review.parse(book,'lcsc',sheet='LCSC');self.assertEqual(purchase['rows'][0]['quantity'],100)
+    def test_inline_passive_parameters_are_checked(self):
+        data='立创编号,参数,数量\nC25804,10kΩ ±5% 薄膜,10\n'.encode()
+        p=review.review(review.parse(review.sheets(data,'BOM.csv'),'bom'),'bom',product,self.store)
+        messages=' '.join(x['message'] for x in p['rows'][0]['issues'])
+        self.assertIn('tolerance',messages);self.assertIn('类型或介质不一致',messages)
+    def test_partial_receipt_allows_repair_of_unreceived_rows(self):
+        data=b'Code,Quantity,Model,Footprint\nC25804,10,0603WAF1002T5E,0603\nC14663,20,WRONG,0603\n'
+        result=self.post('imports',{'filename':'partial.csv','kind':'lcsc','data':base64.b64encode(data).decode()})
+        ident=result.json['record']['id'];record=self.run_audit(ident)
+        first,second=[r['id'] for r in record['payload']['rows']]
+        self.assertEqual(self.post('imports/'+ident+'/approve',{'rows':[first]}).status_code,200)
+        self.assertEqual(self.post('imports/'+ident+'/receive',{'rows':[first],'confirmed':True}).status_code,200)
+        self.assertEqual(self.post('imports/'+ident+'/row',{'id':first,'source':{'quantity':'99'}}).status_code,400)
+        self.assertEqual(self.post('imports/'+ident+'/row',{'id':second,'source':{'model':'CC0603KRX7R9BB104'}}).status_code,200)
+        record=self.run_audit(ident);self.assertTrue(record['payload']['rows'][0]['received'])
+        self.assertEqual(self.post('imports/'+ident+'/approve',{'rows':[second]}).status_code,200)
+        self.assertEqual(self.post('imports/'+ident+'/receive',{'rows':[second],'confirmed':True}).status_code,200)
+        self.assertEqual(self.store.item('C25804')['quantity'],10);self.assertEqual(self.store.item('C14663')['quantity'],20)
+
+if __name__=='__main__':unittest.main()
